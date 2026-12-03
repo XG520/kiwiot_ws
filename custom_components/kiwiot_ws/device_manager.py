@@ -1,5 +1,5 @@
 ﻿import logging
-from .const import LOGGER_NAME
+from .const import LOGGER_NAME, CONF_UNLOCK_ENABLED
 from .conn.userinfo import (
     get_ggid, 
     get_ddevices, 
@@ -16,7 +16,7 @@ from .entity.lock import (
     KiwiLockCamera, 
     KiwiLockStatus
     )
-from .entity.lock_ctrl import KiwiLockPasswordInput, KiwiLockPasswordConfirm, KiwiLockUnlockDataInput
+from .entity.lock_ctrl import KiwiLockPasswordInput, KiwiLockPasswordConfirm
 from .conn.utils import (
     get_latest_event, 
     get_history_events, 
@@ -35,6 +35,7 @@ async def initialize_devices_and_groups(hass, entry, session, callback):
             return
 
         all_device_entities = []  
+        unlock_enabled = entry.data.get(CONF_UNLOCK_ENABLED, True)
         for group in groups:
             devices = await get_ddevices(hass, entry, group["gid"], session)
             if not devices:
@@ -61,18 +62,19 @@ async def initialize_devices_and_groups(hass, entry, session, callback):
                         
                     _LOGGER.info(f"图像事件: {video_info}")
 
-                    password_input = KiwiLockPasswordInput(hass, lock_device, master_uid, device_info["did"])
-                    unlock_data_input = KiwiLockUnlockDataInput(hass, lock_device, master_uid, device_info["did"])
-                    password_confirm = KiwiLockPasswordConfirm(hass, entry, lock_device, master_uid, device_info["did"], password_input, unlock_data_input)
+                    password_input = None
+                    password_confirm = None
+                    if unlock_enabled:
+                        password_input = KiwiLockPasswordInput(hass, lock_device, master_uid, device_info["did"])
+                        password_confirm = KiwiLockPasswordConfirm(hass, entry, lock_device, master_uid, device_info["did"], password_input, device_info.get("pk", ""))
                     device_entities = [
                         KiwiLockStatus(hass, lock_device, latest_event, history_events),  
                         KiwiLockEvent(hass, lock_device, latest_event, history_events, users),  
                         KiwiLockInfo(hass, lock_device, group),
-                        password_input, 
-                        password_confirm,
-                        unlock_data_input,
-                        KiwiLockCamera(hass, lock_device, latest_data_event, video_info) 
                     ]
+                    if password_input is not None:
+                        device_entities.extend([password_input, password_confirm])
+                    device_entities.append(KiwiLockCamera(hass, lock_device, latest_data_event, video_info))
 
                     if users:
                         #_LOGGER.info(f"用户数据结构示例: {users[0]}")  

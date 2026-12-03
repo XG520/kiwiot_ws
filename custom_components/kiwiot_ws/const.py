@@ -5,6 +5,7 @@ CONF_CREDENTIAL = "credential"
 CONF_CLIENT_ID = "X-Kiwik-Client-Id"
 CONF_ACCESS_TOKEN = "access_token"
 CONF_IGNORE_SSL = "ignore_ssl"
+CONF_UNLOCK_ENABLED = "unlock_enabled"
 
 # 实体类别
 DEVICE_TYPES = {

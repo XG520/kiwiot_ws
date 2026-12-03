@@ -15,6 +15,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.components.text import TextEntity
 from homeassistant.config_entries import ConfigEntry
 from ..conn.token_manager import TokenManager
+from ..mjif import decode_keyframes
 
 
 _LOGGER = logging.getLogger(f"{LOGGER_NAME}_{__name__}")
@@ -397,23 +398,57 @@ class KiwiLockCamera(Camera):
         """获取摄像头图片."""
         _LOGGER.debug("开始获取相机图片")
         url = None
-        if self._video_info and "media" in self._video_info and "uri" in self._video_info["media"]:
-            url = self._video_info["media"]["uri"]
-            _LOGGER.debug(f"使用视频信息URL: {url}")
-        elif (self._event_data and 
+        # 优先使用事件抓拍的 JPG 快照(media 里的 .mjif 是私有视频容器, 不能当图片解码)
+        if (self._event_data and 
               "data" in self._event_data and 
               "image" in self._event_data["data"] and 
               "uri" in self._event_data["data"]["image"]):
-            url = self._event_data["data"]["image"]["uri"]
-            _LOGGER.debug(f"使用事件数据URL: {url}")
+            uri = self._event_data["data"]["image"]["uri"]
+            if str(uri).lower().split("?")[0].endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")):
+                url = uri
+                _LOGGER.debug(f"使用事件数据URL: {url}")
+        elif (self._video_info and "media" in self._video_info and "uri" in self._video_info["media"]
+              and str(self._video_info["media"]["uri"]).lower().split("?")[0].endswith(
+                  (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"))):
+            url = self._video_info["media"]["uri"]
+            _LOGGER.debug(f"使用视频信息URL: {url}")
             
-        if not url:
-            _LOGGER.warning("没有找到有效的图片URL")
-            return None
-
-        image_data = await self._image_cache.get_image(url)
+        if url:
+            image_data = await self._image_cache.get_image(url)
+        else:
+            image_data = await self._async_get_video_frame()
         _LOGGER.info(f"图片获取{'成功' if image_data else '失败'}")
         return image_data
+
+    async def _async_get_video_frame(self) -> bytes | None:
+        """从 .mjif 事件视频中解码关键帧作为图片."""
+        media = (self._video_info or {}).get("media") or {}
+        uri = media.get("uri")
+        secret = media.get("secret")
+        if not uri or not secret or not str(uri).lower().split("?")[0].endswith(".mjif"):
+            return None
+
+        session = self.hass.data.get(DOMAIN, {}).get("session")
+        if session is None:
+            return None
+
+        try:
+            async with session.get(uri) as response:
+                if response.status != 200:
+                    _LOGGER.warning(f"下载视频失败: HTTP {response.status}")
+                    return None
+                data = await response.read()
+
+            frames = await self.hass.async_add_executor_job(decode_keyframes, data, secret)
+            if not frames:
+                _LOGGER.warning("视频中没有可解码的关键帧")
+                return None
+
+            _LOGGER.debug(f"视频关键帧解码成功: {len(frames)}")
+            return await self._image_cache.get_image_from_bytes(frames[0], uri)
+        except Exception as e:
+            _LOGGER.error(f"解析视频失败: {e}")
+            return None
 
     async def update_from_event(self, event_data):
         """从新事件更新相机数据."""
@@ -429,6 +464,8 @@ class KiwiLockCamera(Camera):
                 "image" in self._event_data["data"] and 
                 "uri" in self._event_data["data"]["image"]):
                 url = self._event_data["data"]["image"]["uri"]
+                if not str(url).lower().split("?")[0].endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")):
+                    url = None
                 
             if url:
                 _LOGGER.debug(f"开始预下载图片: {url}")

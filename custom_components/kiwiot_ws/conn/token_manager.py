@@ -3,6 +3,8 @@ import logging
 import json
 import time
 import os
+import re
+import base64
 import aiofiles
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -10,9 +12,11 @@ from datetime import datetime
 from asyncio import Lock
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from ..const import BASE_URL, LOGGER_NAME, CONF_IDENTIFIER, CONF_CREDENTIAL, CONF_CLIENT_ID
+from ..const import BASE_URL, LOGGER_NAME, CONF_IDENTIFIER, CONF_CREDENTIAL, CONF_CLIENT_ID, DOMAIN
 
 _LOGGER = logging.getLogger(f"{LOGGER_NAME}_{__name__}")
+
+CLIENT_ID_META_RE = re.compile(r'name="apple-mobile-xclient"\s+content="([^"]+)"')
 
 class TokenManager:
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry):
@@ -21,7 +25,7 @@ class TokenManager:
         self._entry = entry
         self._identifier = entry.data.get(CONF_IDENTIFIER)
         self._credential = entry.data.get(CONF_CREDENTIAL)
-        self._client_id = entry.data.get(CONF_CLIENT_ID)
+        self._client_id = entry.data.get(CONF_CLIENT_ID) or hass.data.get(DOMAIN, {}).get("client_id")
         self._access_token: Optional[str] = None
         self._refresh_token: Optional[str] = None
         self._token_type: str = "bearer"
@@ -80,6 +84,9 @@ class TokenManager:
         """获取有效的access token"""
         async with self._lock:
             try:
+                if not self._client_id:
+                    self._client_id = await self._fetch_client_id(session)
+
                 if not self._storage_file.exists(): 
                     _LOGGER.debug(f"Token存储文件不存在，将获取新token: {self._storage_file}")
                     await self._fetch_new_token(session)
@@ -169,9 +176,47 @@ class TokenManager:
             _LOGGER.error(f"刷新token时发生错误: {e}")
             raise
 
+    @property
+    def client_id(self) -> Optional[str]:
+        """当前使用的 Client ID"""
+        return self._client_id
+
+    async def _fetch_client_id(self, session) -> Optional[str]:
+        """从 H5 页面自动获取 X-Kiwik-Client-Id"""
+        try:
+            async with session.get(
+                BASE_URL,
+                timeout=aiohttp.ClientTimeout(total=10)
+            ) as response:
+                if response.status != 200:
+                    _LOGGER.warning(f"自动获取Client ID失败: HTTP {response.status}")
+                    return None
+                html = await response.text()
+
+            match = CLIENT_ID_META_RE.search(html)
+            if not match:
+                _LOGGER.warning("H5页面中未找到Client ID配置")
+                return None
+
+            value = match.group(1)
+            payload = value[4:-4]
+            payload += "=" * (-len(payload) % 4)
+            decoded = base64.b64decode(payload).decode("utf-8", "ignore")
+            client_id = decoded.split("|")[0].strip()
+
+            if client_id:
+                self.hass.data.setdefault(DOMAIN, {})["client_id"] = client_id
+                _LOGGER.info("已从H5页面自动获取Client ID")
+                return client_id
+        except Exception as e:
+            _LOGGER.warning(f"自动获取Client ID失败: {e}")
+        return None
+
     async def _fetch_new_token(self, session) -> None:
-        """获取新的token"""
-        headers = {"X-Kiwik-Client-Id": self._client_id}
+        """获取新的token, Client ID 缺失或失效时自动获取"""
+        if not self._client_id:
+            self._client_id = await self._fetch_client_id(session)
+
         data = {
             "identifier": self._identifier,
             "credential": self._credential,
@@ -179,21 +224,27 @@ class TokenManager:
         }
 
         try:
-            async with session.post(
-                f"{BASE_URL}/restapi/auth/tokens", 
-                headers=headers, 
-                json=data,
-                timeout=aiohttp.ClientTimeout(total=10)
-            ) as response:
-                response_data = await response.json()
-                
-                if response.status == 201:
-                    await self._update_tokens(response_data)
-                    #_LOGGER.info("获取新token成功{}". format(response_data))  
-                else:
-                    raise ValueError(f"获取token请求失败: {response_data.get('message')}")
-                    
+            for attempt in range(2):
+                headers = {"X-Kiwik-Client-Id": self._client_id or ""}
+                async with session.post(
+                    f"{BASE_URL}/restapi/auth/tokens",
+                    headers=headers,
+                    json=data,
+                    timeout=aiohttp.ClientTimeout(total=10)
+                ) as response:
+                    if response.status == 201:
+                        await self._update_tokens(await response.json())
+                        return
 
+                    body = await response.text()
+                    if response.status == 401 and attempt == 0:
+                        fetched = await self._fetch_client_id(session)
+                        if fetched and fetched != self._client_id:
+                            self._client_id = fetched
+                            _LOGGER.warning("Client ID校验失败, 已自动获取新的Client ID并重试")
+                            continue
+
+                    raise ValueError(f"获取token请求失败: HTTP {response.status} {body[:100]}")
         except Exception as e:
             _LOGGER.error(f"获取新token时发生错误: {e}")
             raise

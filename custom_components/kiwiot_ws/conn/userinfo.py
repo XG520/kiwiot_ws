@@ -101,19 +101,21 @@ async def update_lock_user_alias(hass, entry, did, user_type, user_id, new_alias
 async def create_mfa_token(hass, entry, uid, number, session):
     """开锁"""
     token_manager = TokenManager(hass, entry)
-    token = await token_manager.get_token(session)
+    await token_manager.get_token(session)
     domain_data = hass.data.get(DOMAIN, {})
-    client_id = domain_data.get("client_id")
-    _LOGGER.info(f"创建MFA Token: {domain_data}")
+    client_id = token_manager.client_id or domain_data.get("client_id")
 
     if len(number) > 6:
         _LOGGER.error("密码长度不能超过6个字符")
         return False
 
+    if not client_id:
+        _LOGGER.error("缺少Client ID, 无法创建MFA Token")
+        return False
+
     url = f"{BASE_URL}/restapi/users/{uid}/mfa/tokens"
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {token}",
         "x-kiwik-client-id": f"{client_id}"
     }
 
@@ -126,7 +128,7 @@ async def create_mfa_token(hass, entry, uid, number, session):
         async with session.post(url, json=payload, headers=headers) as response:
             try:
                 response_data = await response.json()
-                _LOGGER.info(f"完整响应JSON: {response_data}")
+                _LOGGER.debug("MFA响应: %s", response_data.get("code", "ok"))
             except aiohttp.ContentTypeError:
                 _LOGGER.error("响应不是有效的JSON格式")
                 return None
@@ -134,7 +136,7 @@ async def create_mfa_token(hass, entry, uid, number, session):
                 _LOGGER.error(f"JSON解析异常: {e}")
                 return None
 
-            if response.status == 201:
+            if response.status in (200, 201):
                 if isinstance(response_data, dict):
                     if "access_token" in response_data:
                         _LOGGER.info("开锁凭证获取成功")
@@ -159,7 +161,7 @@ async def create_mfa_token(hass, entry, uid, number, session):
                     "details": response_data.get("details")
                 })
                 
-            _LOGGER.error(f"请求失败 [{error_info['status']}]: {error_info['message']}")
+            _LOGGER.error(f"请求失败 [{error_info['status']}] code={error_info.get('code')}: {error_info['message']}")
             return {
                 "success": False,
                 "error": error_info
